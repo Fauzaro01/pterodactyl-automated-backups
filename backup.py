@@ -1,0 +1,628 @@
+import os
+import time
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+from typing import Dict, List, Any, Optional
+
+from logprise import logger
+import requests
+
+from api_request import request
+from config import (
+    BACKUP_CONCURRENCY,
+    DOWNLOAD_MAX_MBPS,
+    GET_URL,
+    LOCAL_BACKUP_DIR,
+    MAX_RETRIES,
+    POST_BACKUP_SCRIPT,
+    ROTATE,
+    SERVERS_URL,
+)
+
+
+def _sanitize_path_part(value: str) -> str:
+    """Sanitize value for safe cross-platform filenames."""
+    sanitized = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "_", str(value or "").strip())
+    sanitized = re.sub(r"\s+", "_", sanitized)
+    return sanitized[:120] or "unknown"
+
+
+def _extract_download_url(download_payload: Dict[str, Any]) -> str:
+    """Extract download URL from Pterodactyl download endpoint response."""
+    attrs = download_payload.get("attributes")
+    candidates = [download_payload]
+
+    if isinstance(attrs, dict):
+        candidates.append(attrs)
+
+    for source in candidates:
+        for key in ("url", "signed_url", "download_url"):
+            value = source.get(key)
+            if value:
+                return str(value)
+
+    raise requests.exceptions.RequestException(
+        "Backup download URL not found in API response"
+    )
+
+
+def _resolve_filename(response: requests.Response, backup_uuid: str) -> str:
+    """Resolve filename from headers or URL, fallback to uuid.zip."""
+    disposition = response.headers.get("content-disposition", "")
+    if "filename=" in disposition:
+        filename = disposition.split("filename=")[-1].strip().strip('"')
+        if filename:
+            return _sanitize_path_part(filename)
+
+    url_path_name = Path(unquote(urlparse(str(response.url)).path)).name
+    if url_path_name:
+        return _sanitize_path_part(url_path_name)
+
+    return f"backup_{backup_uuid}.zip"
+
+
+def _format_size(size_bytes: int) -> str:
+    """Format bytes to human readable size."""
+    size = float(max(0, size_bytes))
+    units = ["B", "KB", "MB", "GB", "TB"]
+
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.2f} {unit}"
+        size /= 1024
+
+    return f"{size_bytes} B"
+
+
+def _mb_to_human(value_mb: Any) -> str:
+    """Convert MB value to human-readable string."""
+    try:
+        value_int = int(value_mb or 0)
+    except (TypeError, ValueError):
+        value_int = 0
+    return _format_size(value_int * 1024 * 1024)
+
+
+def _iso_now() -> str:
+    """Current UTC timestamp in ISO8601 format."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _build_server_info_payload(
+    server_attr: Dict[str, Any],
+    backup_attributes: Dict[str, Any],
+    archive_path: Path,
+    archive_size: int,
+    backup_uuid: str,
+    server_backup_url: str,
+) -> Dict[str, Any]:
+    """Build detailed server metadata payload for easier troubleshooting/auditing."""
+    backup_name = backup_attributes.get("name") or f"backup_{backup_uuid}"
+    limits = server_attr.get("limits") or {}
+    feature_limits = server_attr.get("feature_limits") or {}
+
+    return {
+        "generated_at": _iso_now(),
+        "schema_version": 3,
+        "source": "pterodactyl-automated-backups",
+        "server": {
+            "identifier": server_attr.get("identifier"),
+            "name": server_attr.get("name"),
+            "description": server_attr.get("description"),
+            "node": server_attr.get("node"),
+            "status": {
+                "is_installing": server_attr.get("is_installing"),
+                "is_suspended": server_attr.get("is_suspended"),
+                "is_transferring": server_attr.get("is_transferring"),
+            },
+            "resource_limits": limits,
+            "feature_limits": feature_limits,
+            "spec": {
+                "limits": {
+                    "cpu_percent": limits.get("cpu"),
+                    "memory_mb": limits.get("memory"),
+                    "memory_human": _mb_to_human(limits.get("memory")),
+                    "disk_mb": limits.get("disk"),
+                    "disk_human": _mb_to_human(limits.get("disk")),
+                    "io_weight": limits.get("io"),
+                    "swap_mb": limits.get("swap"),
+                    "swap_human": _mb_to_human(limits.get("swap")),
+                    "threads": limits.get("threads"),
+                },
+                "feature_limits": {
+                    "database_limit": feature_limits.get("databases"),
+                    "allocation_limit": feature_limits.get("allocations"),
+                    "backup_limit": feature_limits.get("backups"),
+                },
+            },
+            "container": {
+                "image": (server_attr.get("container") or {}).get("image"),
+                "startup_command": (server_attr.get("container") or {}).get("startup_command"),
+            },
+            "created_at": server_attr.get("created_at"),
+            "updated_at": server_attr.get("updated_at"),
+        },
+        "latest_backup": {
+            "uuid": backup_uuid,
+            "name": backup_name,
+            "is_successful": backup_attributes.get("is_successful"),
+            "is_locked": backup_attributes.get("is_locked"),
+            "bytes": backup_attributes.get("bytes"),
+            "size_human": _format_size(int(backup_attributes.get("bytes") or 0)),
+            "checksum": backup_attributes.get("checksum"),
+            "completed_at": backup_attributes.get("completed_at"),
+            "created_at": backup_attributes.get("created_at"),
+        },
+        "local_storage": {
+            "directory": str(archive_path.parent),
+            "archive_file": archive_path.name,
+            "archive_file_path": str(archive_path),
+            "archive_size_bytes": archive_size,
+            "archive_size_human": _format_size(archive_size),
+        },
+        "api_context": {
+            "backups_url": server_backup_url,
+            "download_endpoint": f"{server_backup_url}/{backup_uuid}/download",
+        },
+        "raw_server_attributes": server_attr,
+        "raw_backup_attributes": backup_attributes,
+    }
+
+
+def _download_archive_with_resume(
+    download_url: str,
+    archive_path: Path,
+    server_id: str,
+) -> int:
+    """Download file with resume/retry support using HTTP Range header."""
+    max_bytes_per_sec = int(DOWNLOAD_MAX_MBPS * 1024 * 1024) if DOWNLOAD_MAX_MBPS > 0 else 0
+    if max_bytes_per_sec > 0:
+        logger.info(
+            f"[{server_id}] Download throttle active at {DOWNLOAD_MAX_MBPS:.2f} MB/s"
+        )
+
+    if archive_path.exists():
+        existing = archive_path.stat().st_size
+        logger.info(
+            f"[{server_id}] Archive already exists ({archive_path.name}, {_format_size(existing)}), skipping download"
+        )
+        return existing
+
+    partial_path = archive_path.with_suffix(archive_path.suffix + ".part")
+    expected_total_size: Optional[int] = None
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        existing_size = partial_path.stat().st_size if partial_path.exists() else 0
+        headers = {}
+        write_mode = "wb"
+
+        if existing_size > 0:
+            headers["Range"] = f"bytes={existing_size}-"
+            write_mode = "ab"
+
+        try:
+            with requests.get(
+                download_url,
+                stream=True,
+                timeout=180,
+                headers=headers,
+            ) as response:
+                response.raise_for_status()
+
+                if existing_size > 0 and response.status_code == 200:
+                    logger.warning(
+                        f"[{server_id}] Server does not support resume for this file, restarting download from 0"
+                    )
+                    write_mode = "wb"
+                    existing_size = 0
+
+                if response.status_code == 206:
+                    content_range = response.headers.get("content-range", "")
+                    match = re.match(r"bytes\s+\d+-\d+/(\d+)", content_range)
+                    if match:
+                        expected_total_size = int(match.group(1))
+                elif response.headers.get("content-length", "").isdigit():
+                    content_length = int(response.headers["content-length"])
+                    expected_total_size = existing_size + content_length
+
+                attempt_start = time.monotonic()
+                attempt_downloaded = 0
+
+                with partial_path.open(write_mode) as file_handler:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            file_handler.write(chunk)
+                            if max_bytes_per_sec > 0:
+                                attempt_downloaded += len(chunk)
+                                elapsed = time.monotonic() - attempt_start
+                                expected_elapsed = attempt_downloaded / max_bytes_per_sec
+                                if expected_elapsed > elapsed:
+                                    time.sleep(expected_elapsed - elapsed)
+
+            current_size = partial_path.stat().st_size if partial_path.exists() else 0
+            if expected_total_size and current_size < expected_total_size:
+                raise requests.exceptions.RequestException(
+                    f"Incomplete download: {current_size}/{expected_total_size} bytes"
+                )
+
+            partial_path.replace(archive_path)
+            final_size = archive_path.stat().st_size
+            logger.info(
+                f"[{server_id}] Download completed: {archive_path.name} ({_format_size(final_size)})"
+            )
+            return final_size
+
+        except (requests.exceptions.RequestException, OSError) as e:
+            logger.warning(
+                f"[{server_id}] Download attempt {attempt}/{MAX_RETRIES} failed: {e}"
+            )
+            if attempt == MAX_RETRIES:
+                raise requests.exceptions.RequestException(
+                    f"Download failed after {MAX_RETRIES} attempts"
+                ) from e
+            time.sleep(min(2**attempt, 30))
+
+    raise requests.exceptions.RequestException("Unexpected download failure")
+
+
+def _save_backup_locally(
+    server_attr: Dict[str, Any],
+    backup_uuid: str,
+    backup_details: Dict[str, Any],
+    server_backup_url: str,
+) -> int:
+    """Download backup archive and save metadata into local server folder."""
+    if not LOCAL_BACKUP_DIR:
+        return 0
+
+    server_id = server_attr["identifier"]
+    server_name = server_attr["name"]
+    safe_server_name = _sanitize_path_part(server_name)
+    server_dir = Path(LOCAL_BACKUP_DIR).expanduser() / f"{safe_server_name}_{server_id}"
+    server_dir.mkdir(parents=True, exist_ok=True)
+
+    download_payload = request(
+        f"{server_backup_url}/{backup_uuid}/download",
+        fetch_all_pages=False,
+    )
+    download_url = _extract_download_url(download_payload)
+
+    with requests.get(
+        download_url,
+        stream=True,
+        timeout=120,
+        headers={"Range": "bytes=0-0"},
+    ) as response:
+        response.raise_for_status()
+        filename = _resolve_filename(response, backup_uuid)
+
+    archive_path = server_dir / filename
+    logger.info(f"[{server_id}] Downloading backup archive to {server_dir}")
+    archive_size = _download_archive_with_resume(download_url, archive_path, server_id)
+
+    backup_attributes = backup_details.get("attributes", {})
+    server_info_payload = _build_server_info_payload(
+        server_attr=server_attr,
+        backup_attributes=backup_attributes,
+        archive_path=archive_path,
+        archive_size=archive_size,
+        backup_uuid=backup_uuid,
+        server_backup_url=server_backup_url,
+    )
+
+    server_info_path = server_dir / "server_info.json"
+    with server_info_path.open("w", encoding="utf-8") as f:
+        json.dump(server_info_payload, f, indent=2, ensure_ascii=False)
+
+    metadata = {
+        "server": {
+            "id": server_id,
+            "name": server_name,
+        },
+        "backup": backup_attributes,
+        "archive_file": archive_path.name,
+        "archive_size_bytes": archive_size,
+        "archive_size_human": _format_size(archive_size),
+        "server_info_file": str(server_info_path),
+        "saved_at": int(time.time()),
+        "saved_at_iso": _iso_now(),
+    }
+
+    metadata_path = server_dir / f"backup_{backup_uuid}.json"
+    with metadata_path.open("w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2, ensure_ascii=False)
+
+    logger.success(f"[{server_id}] Backup archive saved at {archive_path}")
+    return archive_size
+
+
+def _wait_backup_completion(
+    server_id: str,
+    backup_uuid: str,
+    server_backup_url: str,
+) -> Dict[str, Any]:
+    """Wait until backup is complete and return details."""
+    logger.info(f"[{server_id}] Waiting for backup completion...")
+    wait_start = time.time()
+    completion_checks = 0
+
+    while True:
+        completion_checks += 1
+        response = request(
+            f"{server_backup_url}/{backup_uuid}",
+            data={"per_page": 100},
+            fetch_all_pages=False,
+        )
+        attributes = response.get("attributes", {})
+
+        if attributes.get("completed_at"):
+            elapsed = time.time() - wait_start
+            logger.info(f"[{server_id}] Backup completed after {elapsed:.1f}s")
+
+            if attributes.get("is_successful") is False:
+                raise requests.exceptions.RequestException("Backup finished with failure")
+
+            return response
+
+        if completion_checks % 6 == 0:  # Log every minute
+            elapsed = time.time() - wait_start
+            logger.info(
+                f"[{server_id}] Still waiting for backup completion ({elapsed:.1f}s elapsed)"
+            )
+
+        time.sleep(10)
+
+
+def remove_old_backup(server: Dict[str, Any]) -> None:
+    """Remove older backups when limit is reached."""
+    server_id = server["attributes"]["identifier"]
+    backup_limit = server["attributes"]["feature_limits"]["backups"]
+    server_name = server["attributes"]["name"]
+
+    logger.info(
+        f"[{server_id}] Checking backups for '{server_name}' (limit: {backup_limit})"
+    )
+    if backup_limit == 0:
+        logger.info(
+            f"[{server_id}] ==> No backups needed for this server"
+        )
+        return
+
+    try:
+        url = f"{SERVERS_URL}{server_id}/backups"
+        response = request(url)
+        backups = sorted(response["data"], key=lambda b: b["attributes"]["created_at"])
+        backup_count = len(backups)
+
+        if backup_count >= backup_limit:
+            # Calculate how many backups to remove
+            to_delete = backup_count - backup_limit + 1
+            logger.info(
+                f"[{server_id}] Need to remove {to_delete} backup(s) to stay under limit"
+            )
+
+            i = 0
+            deleted = 0
+
+            while to_delete > 0 and i < backup_count:
+                backup = backups[i]
+                backup_name = backup["attributes"]["name"]
+                backup_uuid = backup["attributes"]["uuid"]
+                i += 1
+
+                if backup["attributes"]["is_locked"]:
+                    logger.warning(
+                        f"[{server_id}] Backup '{backup_name}' is locked, skipping"
+                    )
+                    continue
+
+                url = f"{SERVERS_URL}{server_id}/backups/{backup_uuid}"
+                logger.info(
+                    f"[{server_id}] Removing backup: '{backup_name}' (UUID: {backup_uuid})"
+                )
+
+                request(url, method="DELETE")
+                deleted += 1
+                to_delete -= 1
+                time.sleep(2)
+
+            if to_delete > 0:
+                logger.error(
+                    f"[{server_id}] Failed to delete enough backups: {to_delete} more needed, "
+                    f"deleted {deleted}, {backup_count-deleted} remain"
+                )
+        else:
+            logger.info(
+                f"[{server_id}] No backups need removal ({backup_count}/{backup_limit})"
+            )
+
+    except requests.exceptions.RequestException as e:
+        logger.error(f"[{server_id}] Error deleting backups: {e}")
+
+
+def _process_single_server(server: Dict[str, Any], index: int, total: int) -> Dict[str, Any]:
+    """Process a single server backup and return server result summary."""
+    server_attr = server["attributes"]
+    server_id = server_attr["identifier"]
+    server_name = server_attr["name"]
+    backup_limit = server_attr["feature_limits"]["backups"]
+    started_at = time.time()
+
+    result = {
+        "server_id": server_id,
+        "server_name": server_name,
+        "status": "failed",
+        "download_size": 0,
+        "error": "",
+        "duration_seconds": 0.0,
+    }
+
+    logger.info(f"[{server_id}] ({index}/{total}) Processing '{server_name}'")
+
+    try:
+        if ROTATE:
+            remove_old_backup(server)
+
+        if backup_limit == 0:
+            logger.info(f"[{server_id}] Backup limit is 0, skipping backup")
+            result["status"] = "skipped"
+            return result
+
+        url = f"{SERVERS_URL}{server_id}/backups"
+        backup = request(url, method="POST", data={"per_page": 100})
+        backup_uuid = backup["attributes"]["uuid"]
+
+        logger.info(f"[{server_id}] Backup started (UUID: {backup_uuid})")
+
+        if POST_BACKUP_SCRIPT or LOCAL_BACKUP_DIR:
+            backup_details = _wait_backup_completion(server_id, backup_uuid, url)
+
+            if LOCAL_BACKUP_DIR:
+                result["download_size"] = _save_backup_locally(
+                    server_attr,
+                    backup_uuid,
+                    backup_details,
+                    url,
+                )
+
+            if POST_BACKUP_SCRIPT:
+                logger.info(f"[{server_id}] Running post-backup script")
+                run_script(server_id, backup_uuid)
+
+        result["status"] = "success"
+        logger.info(f"[{server_id}] Backup process complete")
+        return result
+
+    except requests.exceptions.RequestException as e:
+        result["error"] = str(e)
+        logger.error(f"[{server_id}] Error during backup: {e}")
+        return result
+    except Exception as e:  # defensive catch for worker thread stability
+        result["error"] = str(e)
+        logger.exception(f"[{server_id}] Unhandled error during backup: {e}")
+        return result
+    finally:
+        result["duration_seconds"] = round(time.time() - started_at, 2)
+
+
+def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
+    """Backup all servers with bounded parallelism and return run summary."""
+    servers = all_servers["data"]
+    server_count = len(servers)
+    started_at = time.time()
+
+    if server_count == 0:
+        return {
+            "total_servers": 0,
+            "success_count": 0,
+            "failed_count": 0,
+            "skipped_count": 0,
+            "failed_servers": [],
+            "total_download_bytes": 0,
+            "duration_seconds": 0.0,
+        }
+
+    workers = min(BACKUP_CONCURRENCY, server_count)
+    logger.info(
+        f"Starting backup process for {server_count} servers with concurrency={workers}"
+    )
+
+    results: List[Dict[str, Any]] = []
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(_process_single_server, server, i, server_count)
+            for i, server in enumerate(servers, 1)
+        ]
+
+        for future in as_completed(futures):
+            result = future.result()
+            results.append(result)
+
+            server_id = result["server_id"]
+            status = result["status"]
+            duration = result["duration_seconds"]
+
+            if status == "success":
+                logger.success(
+                    f"[{server_id}] SUCCESS in {duration:.2f}s, downloaded {_format_size(result['download_size'])}"
+                )
+            elif status == "skipped":
+                logger.warning(f"[{server_id}] SKIPPED in {duration:.2f}s")
+            else:
+                logger.error(
+                    f"[{server_id}] FAILED in {duration:.2f}s | {result.get('error', 'Unknown error')}"
+                )
+
+    failed_servers = [r["server_id"] for r in results if r["status"] == "failed"]
+    success_count = sum(1 for r in results if r["status"] == "success")
+    skipped_count = sum(1 for r in results if r["status"] == "skipped")
+    failed_count = len(failed_servers)
+    total_download_bytes = sum(int(r.get("download_size") or 0) for r in results)
+    duration_seconds = round(time.time() - started_at, 2)
+
+    return {
+        "total_servers": server_count,
+        "success_count": success_count,
+        "failed_count": failed_count,
+        "skipped_count": skipped_count,
+        "failed_servers": failed_servers,
+        "total_download_bytes": total_download_bytes,
+        "duration_seconds": duration_seconds,
+    }
+
+
+def run_script(server_id: str, backup_uuid: str) -> None:
+    """Run post-backup script and log result."""
+    script_cmd = f"sh {POST_BACKUP_SCRIPT} {server_id} {backup_uuid}"
+    logger.info(f"[{server_id}] Executing: {script_cmd}")
+
+    exit_status = os.system(script_cmd)
+
+    if exit_status > 0:
+        logger.error(
+            f"[{server_id}] Post-backup script failed with exit code {exit_status}"
+        )
+    else:
+        logger.success(f"[{server_id}] Post-backup script completed successfully")
+
+
+if __name__ == "__main__":
+    logger.info(
+        "Backup script started, "
+        f"ROTATE={ROTATE}, "
+        f"POST_BACKUP_SCRIPT={POST_BACKUP_SCRIPT}, "
+        f"LOCAL_BACKUP_DIR={LOCAL_BACKUP_DIR}, "
+        f"BACKUP_CONCURRENCY={BACKUP_CONCURRENCY}, "
+        f"DOWNLOAD_MAX_MBPS={DOWNLOAD_MAX_MBPS}"
+    )
+    try:
+        server_list = request(GET_URL, data={"per_page": 100, "type": "admin"})
+        server_count = len(server_list.get("data", []))
+        logger.info(f"Retrieved {server_count} servers")
+
+        summary = backup_servers(server_list)
+        logger.info(
+            "Run summary | "
+            f"Total: {summary['total_servers']} | "
+            f"Success: {summary['success_count']} | "
+            f"Failed: {summary['failed_count']} | "
+            f"Skipped: {summary['skipped_count']} | "
+            f"Downloaded: {_format_size(summary['total_download_bytes'])} | "
+            f"Duration: {summary['duration_seconds']:.2f}s"
+        )
+
+        if summary["failed_servers"]:
+            logger.error(
+                f"Failed server IDs: {', '.join(summary['failed_servers'])}"
+            )
+            exit_code = 1
+            logger.warning(f"Exiting with code {exit_code} due to failed backups")
+            exit(exit_code)
+    except Exception as e:
+        logger.exception(f"Unhandled exception in backup script: {e}")
+        exit(2)

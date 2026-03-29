@@ -1,0 +1,9 @@
+# .gitignore
+*.env
+pycache*
+__pycache__*
+backup.log*
+venv/
+.idea/
+*.log
+
