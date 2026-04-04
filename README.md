@@ -4,14 +4,14 @@
 
 ## Overview
 
-Pterodactyl Automated Backups is a Python script that automates the process of creating backups for all servers connected to your panel. It utilizes the Pterodactyl API to initiate backups for multiple servers consecutively. In case of backup failures, it provides a retry mechanism and sends email alerts to notify the administrator.
+Pterodactyl Automated Backups is a Python script that automates the process of creating backups for all servers connected to your panel. It utilizes the Pterodactyl API to initiate backups for multiple servers consecutively. In case of backup failures, it provides a retry mechanism and can send Discord webhook alerts to notify the administrator.
 
 ## Features
 
 - **Fully-automated-backups:** Supports automated backups for all servers connected to your pterodactyl panel.
 - **Reliable:** Handles backup failures and retries the process for failed servers.
 - **User-friendly:** Easy to set up and use, minimal technical expertise required.
-- **Email-support:** Sends optional email alerts to notify the administrator about backup failures.
+- **Discord-webhook-support:** Sends optional Discord webhook alerts to notify the administrator about backup failures.
 - **Detailed-logging:** Logs backup events and errors to a file for easy troubleshooting.
 - **Any-type:** Supports both s3 and filesystem backups.
 - **Backup-rotation** Removes older backups when backup limit is reached (filesystem backups only).
@@ -21,6 +21,9 @@ Pterodactyl Automated Backups is a Python script that automates the process of c
 - **Bounded-parallelism** Processes multiple servers at once with configurable concurrency.
 - **Per-download-throttle** Limits bandwidth per download to reduce load when running backups in parallel.
 - **Run-summary** Prints success/failed/skipped counts, total downloaded size, and total duration to CLI.
+- **Run-summary-json** Saves execution summary to `run_summary.json` for auditing/dashboard.
+- **SHA256-integrity-check** Calculates local SHA256 archive checksum and stores checksum comparison metadata.
+- **Lightweight-api-validation** Validates key API payloads (server list, backup detail, download link).
 - **Detailed-server-metadata** Stores richer per-server metadata for easier auditing and troubleshooting.
 
 ## Prerequisites
@@ -54,20 +57,21 @@ To install Automated Backups, follow these steps:
 5. Generate a client API key on your pterodactyl panel: `Account Settings > API Credentials > Create`
 6. Replace the .env placeholder values with your own configuration.
    - Optional: set `LOCAL_BACKUP_DIR` to export backup archive files to local disk.
-     - On Windows, if not set, default path is `C:/Users/<USERNAME>/Documents/pterodactyl-backups`.
+     - If not set (Windows/Linux), default path is `$currentPath/Backups`.
    - Optional: tune `BACKUP_CONCURRENCY` (recommended 3-5).
    - Optional: set `DOWNLOAD_MAX_MBPS` (per download, `0` means unlimited).
+   - Optional: set `RUN_SUMMARY_FILE` (default `run_summary.json`).
 7. Test the script using following command: `python3 backup.py`
 
 ## Local Backup Folder Structure
 
-When `LOCAL_BACKUP_DIR` is set, the script will create this structure:
+When `LOCAL_BACKUP_DIR` is set (or defaulted to `$currentPath/Backups`), the script will create this structure:
 
 - `<LOCAL_BACKUP_DIR>/<server_name>_<server_id>/server_info.json`
 - `<LOCAL_BACKUP_DIR>/<server_name>_<server_id>/backup_<backup_uuid>.json`
 - `<LOCAL_BACKUP_DIR>/<server_name>_<server_id>/<backup-archive-file>`
 
-`server_info.json` now contains richer details (server status, limits, container/startup info, latest backup summary, local file info, and API context), including explicit `spec` fields for database/allocation/backup limits and CPU/memory/disk resources. `backup_<backup_uuid>.json` contains metadata about the downloaded backup file.
+`server_info.json` now contains richer details (server status, limits, container/startup info, latest backup summary, local file info, and API context), including explicit `spec` fields for database/allocation/backup limits and CPU/memory/disk resources. `backup_<backup_uuid>.json` contains metadata about the downloaded backup file, including local `archive_sha256` and checksum comparison status.
 
 If a download is interrupted, the script retries and resumes from the partial `.part` file when the remote endpoint supports `Range` requests.
 

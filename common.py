@@ -1,10 +1,10 @@
 import importlib
-import os
 import time
 
-from logprise import logger, appriser
+from logprise import logger
+import requests
 
-from config import LOG_LEVEL, SEND_EMAILS
+from config import DISCORD_WEBHOOK_URL, LOG_LEVEL, NOTIFY_BODY, NOTIFY_SUBJECT, SEND_NOTIFICATIONS
 
 
 __all__ = ["notify_error"]
@@ -42,40 +42,37 @@ if LOG_LEVEL not in [
 
 
 def notify_error(error: str = "") -> None:
-    """Send error notification via email if enabled."""
-    if not SEND_EMAILS:
+    """Send error notification via Discord webhook if enabled."""
+    if not SEND_NOTIFICATIONS:
         return
 
-    subject = os.getenv("EMAIL_SUBJECT", "Backup Error")
-    body = os.getenv("EMAIL_BODY", "An error occurred during backup:") + f"\n\n{error}"
-    to_email = os.getenv("TO_EMAIL")
-
-    if not to_email:
-        logger.error("TO_EMAIL not set, can't send error notification")
+    if not DISCORD_WEBHOOK_URL:
+        logger.error("DISCORD_WEBHOOK_URL not set, can't send Discord notification")
         return
 
     logger.info(
         f"Sending error notification: {error[:50]}{'...' if len(error) > 50 else ''}"
     )
 
-    from_email = os.getenv("FROM_EMAIL", "")
-    from_password = os.getenv("FROM_PASSWORD", "")
-    smtp_server = os.getenv("SMTP_SERVER", "")
-    smtp_port = os.getenv("SMTP_PORT", "587")
-
-    mail_url = (
-        f"mailto://{from_email}:{from_password}@{smtp_server}:{smtp_port}/"
-        f"?from={from_email}&to={to_email}"
-    )
-
-    appriser.add(mail_url)
+    body = f"{NOTIFY_BODY}\n\n{error}".strip()
+    payload = {
+        "embeds": [
+            {
+                "title": NOTIFY_SUBJECT,
+                "description": body[:4000],
+                "color": 15158332,
+            }
+        ]
+    }
 
     try:
-        result = appriser.notify(title=subject, body=body)
-        if not result:
-            logger.error("Failed to send notification email")
+        response = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=15)
+        if response.status_code not in (200, 204):
+            logger.error(
+                f"Failed to send Discord notification: HTTP {response.status_code} - {response.text}"
+            )
     except Exception as e:
-        logger.exception(f"Error sending notification: {e}")
+        logger.exception(f"Error sending Discord notification: {e}")
 
 
 def _check_required(name: str) -> None:
@@ -98,13 +95,10 @@ _check_required("API_KEY")
 _check_required("GET_URL")
 _check_required("SERVERS_URL")
 
-if SEND_EMAILS:
-    logger.info("Email notifications enabled, checking email configuration")
-    _check_required("FROM_EMAIL")
-    _check_required("SMTP_SERVER")
-    _check_required("SMTP_PORT")
-    _check_required("TO_EMAIL")
+if SEND_NOTIFICATIONS:
+    logger.info("Discord notifications enabled, checking webhook configuration")
+    _check_required("DISCORD_WEBHOOK_URL")
 else:
-    logger.info("Email notifications disabled")
+    logger.info("Notifications disabled")
 
 logger.debug(f"Initialization completed in {time.time() - start_time:.3f}s")

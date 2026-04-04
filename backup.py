@@ -2,6 +2,7 @@ import os
 import time
 import json
 import re
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ from config import (
     MAX_RETRIES,
     POST_BACKUP_SCRIPT,
     ROTATE,
+    RUN_SUMMARY_FILE,
     SERVERS_URL,
 )
 
@@ -92,11 +94,91 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _validate_server_list_payload(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Validate lightweight schema for server list endpoint."""
+    if not isinstance(payload, dict):
+        raise requests.exceptions.RequestException("Server list payload is not an object")
+
+    data = payload.get("data")
+    if data is None:
+        return []
+
+    if not isinstance(data, list):
+        raise requests.exceptions.RequestException("Server list 'data' is not a list")
+
+    for i, item in enumerate(data):
+        attributes = (item or {}).get("attributes") if isinstance(item, dict) else None
+        if not isinstance(attributes, dict):
+            raise requests.exceptions.RequestException(
+                f"Invalid server item at index {i}: missing attributes"
+            )
+
+        if not attributes.get("identifier"):
+            raise requests.exceptions.RequestException(
+                f"Invalid server item at index {i}: missing identifier"
+            )
+
+        if "feature_limits" not in attributes or not isinstance(
+            attributes.get("feature_limits"), dict
+        ):
+            raise requests.exceptions.RequestException(
+                f"Invalid server item at index {i}: missing feature_limits"
+            )
+
+    return data
+
+
+def _validate_backup_details_payload(payload: Dict[str, Any], server_id: str) -> Dict[str, Any]:
+    """Validate lightweight schema for backup details endpoint."""
+    if not isinstance(payload, dict):
+        raise requests.exceptions.RequestException(
+            f"[{server_id}] Backup details payload is not an object"
+        )
+
+    attributes = payload.get("attributes")
+    if not isinstance(attributes, dict):
+        raise requests.exceptions.RequestException(
+            f"[{server_id}] Backup details missing 'attributes' object"
+        )
+
+    return attributes
+
+
+def _validate_download_payload(payload: Dict[str, Any], server_id: str) -> None:
+    """Validate lightweight schema for backup download endpoint."""
+    if not isinstance(payload, dict):
+        raise requests.exceptions.RequestException(
+            f"[{server_id}] Download payload is not an object"
+        )
+
+    attrs = payload.get("attributes")
+    has_url_root = any(payload.get(k) for k in ("url", "signed_url", "download_url"))
+    has_url_attr = isinstance(attrs, dict) and any(
+        attrs.get(k) for k in ("url", "signed_url", "download_url")
+    )
+
+    if not (has_url_root or has_url_attr):
+        raise requests.exceptions.RequestException(
+            f"[{server_id}] Download payload missing signed URL"
+        )
+
+
+def _calculate_sha256(file_path: Path) -> str:
+    """Calculate sha256 hash for file integrity checks."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _build_server_info_payload(
     server_attr: Dict[str, Any],
     backup_attributes: Dict[str, Any],
     archive_path: Path,
     archive_size: int,
+    archive_sha256: str,
+    checksum_match: Optional[bool],
     backup_uuid: str,
     server_backup_url: str,
 ) -> Dict[str, Any]:
@@ -163,6 +245,9 @@ def _build_server_info_payload(
             "archive_file_path": str(archive_path),
             "archive_size_bytes": archive_size,
             "archive_size_human": _format_size(archive_size),
+            "archive_sha256": archive_sha256,
+            "remote_checksum": backup_attributes.get("checksum"),
+            "checksum_match": checksum_match,
         },
         "api_context": {
             "backups_url": server_backup_url,
@@ -274,10 +359,10 @@ def _save_backup_locally(
     backup_uuid: str,
     backup_details: Dict[str, Any],
     server_backup_url: str,
-) -> int:
+) -> Dict[str, Any]:
     """Download backup archive and save metadata into local server folder."""
     if not LOCAL_BACKUP_DIR:
-        return 0
+        return {"archive_size": 0, "archive_sha256": "", "checksum_match": None}
 
     server_id = server_attr["identifier"]
     server_name = server_attr["name"]
@@ -289,6 +374,7 @@ def _save_backup_locally(
         f"{server_backup_url}/{backup_uuid}/download",
         fetch_all_pages=False,
     )
+    _validate_download_payload(download_payload, server_id)
     download_url = _extract_download_url(download_payload)
 
     with requests.get(
@@ -303,13 +389,21 @@ def _save_backup_locally(
     archive_path = server_dir / filename
     logger.info(f"[{server_id}] Downloading backup archive to {server_dir}")
     archive_size = _download_archive_with_resume(download_url, archive_path, server_id)
+    archive_sha256 = _calculate_sha256(archive_path)
 
     backup_attributes = backup_details.get("attributes", {})
+    remote_checksum = str(backup_attributes.get("checksum") or "").strip().lower()
+    checksum_match = (
+        archive_sha256.lower() == remote_checksum if remote_checksum else None
+    )
+
     server_info_payload = _build_server_info_payload(
         server_attr=server_attr,
         backup_attributes=backup_attributes,
         archive_path=archive_path,
         archive_size=archive_size,
+        archive_sha256=archive_sha256,
+        checksum_match=checksum_match,
         backup_uuid=backup_uuid,
         server_backup_url=server_backup_url,
     )
@@ -327,6 +421,9 @@ def _save_backup_locally(
         "archive_file": archive_path.name,
         "archive_size_bytes": archive_size,
         "archive_size_human": _format_size(archive_size),
+        "archive_sha256": archive_sha256,
+        "remote_checksum": backup_attributes.get("checksum"),
+        "checksum_match": checksum_match,
         "server_info_file": str(server_info_path),
         "saved_at": int(time.time()),
         "saved_at_iso": _iso_now(),
@@ -336,8 +433,17 @@ def _save_backup_locally(
     with metadata_path.open("w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2, ensure_ascii=False)
 
+    if checksum_match is False:
+        logger.warning(
+            f"[{server_id}] SHA256 checksum mismatch. local={archive_sha256} remote={remote_checksum}"
+        )
+
     logger.success(f"[{server_id}] Backup archive saved at {archive_path}")
-    return archive_size
+    return {
+        "archive_size": archive_size,
+        "archive_sha256": archive_sha256,
+        "checksum_match": checksum_match,
+    }
 
 
 def _wait_backup_completion(
@@ -357,7 +463,7 @@ def _wait_backup_completion(
             data={"per_page": 100},
             fetch_all_pages=False,
         )
-        attributes = response.get("attributes", {})
+        attributes = _validate_backup_details_payload(response, server_id)
 
         if attributes.get("completed_at"):
             elapsed = time.time() - wait_start
@@ -457,6 +563,8 @@ def _process_single_server(server: Dict[str, Any], index: int, total: int) -> Di
         "server_name": server_name,
         "status": "failed",
         "download_size": 0,
+        "archive_sha256": "",
+        "checksum_match": None,
         "error": "",
         "duration_seconds": 0.0,
     }
@@ -482,12 +590,15 @@ def _process_single_server(server: Dict[str, Any], index: int, total: int) -> Di
             backup_details = _wait_backup_completion(server_id, backup_uuid, url)
 
             if LOCAL_BACKUP_DIR:
-                result["download_size"] = _save_backup_locally(
+                local_save = _save_backup_locally(
                     server_attr,
                     backup_uuid,
                     backup_details,
                     url,
                 )
+                result["download_size"] = int(local_save.get("archive_size") or 0)
+                result["archive_sha256"] = str(local_save.get("archive_sha256") or "")
+                result["checksum_match"] = local_save.get("checksum_match")
 
             if POST_BACKUP_SCRIPT:
                 logger.info(f"[{server_id}] Running post-backup script")
@@ -511,7 +622,19 @@ def _process_single_server(server: Dict[str, Any], index: int, total: int) -> Di
 
 def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
     """Backup all servers with bounded parallelism and return run summary."""
-    servers = all_servers["data"]
+    if not isinstance(all_servers, dict):
+        logger.warning(
+            "Unexpected server list payload type from API; expected dict. Treating as empty list."
+        )
+        all_servers = {}
+
+    servers = all_servers.get("data") or []
+    if not isinstance(servers, list):
+        logger.warning(
+            "Unexpected 'data' shape in server list payload; expected list. Treating as empty list."
+        )
+        servers = []
+
     server_count = len(servers)
     started_at = time.time()
 
@@ -522,6 +645,8 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
             "failed_count": 0,
             "skipped_count": 0,
             "failed_servers": [],
+            "errors": [],
+            "server_results": [],
             "total_download_bytes": 0,
             "duration_seconds": 0.0,
         }
@@ -562,6 +687,11 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
     success_count = sum(1 for r in results if r["status"] == "success")
     skipped_count = sum(1 for r in results if r["status"] == "skipped")
     failed_count = len(failed_servers)
+    errors = [
+        {"server_id": r["server_id"], "error": r["error"]}
+        for r in results
+        if r["status"] == "failed" and r.get("error")
+    ]
     total_download_bytes = sum(int(r.get("download_size") or 0) for r in results)
     duration_seconds = round(time.time() - started_at, 2)
 
@@ -571,9 +701,39 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
         "failed_count": failed_count,
         "skipped_count": skipped_count,
         "failed_servers": failed_servers,
+        "errors": errors,
+        "server_results": results,
         "total_download_bytes": total_download_bytes,
         "duration_seconds": duration_seconds,
     }
+
+
+def _write_run_summary_json(summary: Dict[str, Any]) -> None:
+    """Persist execution summary to JSON file for auditing/dashboard usage."""
+    summary_payload = {
+        "generated_at": _iso_now(),
+        "source": "pterodactyl-automated-backups",
+        "summary": {
+            "total_servers": summary.get("total_servers", 0),
+            "success_count": summary.get("success_count", 0),
+            "failed_count": summary.get("failed_count", 0),
+            "skipped_count": summary.get("skipped_count", 0),
+            "total_download_bytes": summary.get("total_download_bytes", 0),
+            "total_download_human": _format_size(int(summary.get("total_download_bytes", 0))),
+            "duration_seconds": summary.get("duration_seconds", 0),
+        },
+        "failed_servers": summary.get("failed_servers", []),
+        "errors": summary.get("errors", []),
+        "server_results": summary.get("server_results", []),
+    }
+
+    output_path = Path(RUN_SUMMARY_FILE).expanduser()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with output_path.open("w", encoding="utf-8") as f:
+        json.dump(summary_payload, f, indent=2, ensure_ascii=False)
+
+    logger.info(f"Run summary JSON saved to {output_path}")
 
 
 def run_script(server_id: str, backup_uuid: str) -> None:
@@ -598,14 +758,28 @@ if __name__ == "__main__":
         f"POST_BACKUP_SCRIPT={POST_BACKUP_SCRIPT}, "
         f"LOCAL_BACKUP_DIR={LOCAL_BACKUP_DIR}, "
         f"BACKUP_CONCURRENCY={BACKUP_CONCURRENCY}, "
-        f"DOWNLOAD_MAX_MBPS={DOWNLOAD_MAX_MBPS}"
+        f"DOWNLOAD_MAX_MBPS={DOWNLOAD_MAX_MBPS}, "
+        f"RUN_SUMMARY_FILE={RUN_SUMMARY_FILE}"
     )
     try:
         server_list = request(GET_URL, data={"per_page": 100, "type": "admin"})
+        try:
+            validated_servers = _validate_server_list_payload(server_list)
+            if isinstance(server_list, dict):
+                server_list["data"] = validated_servers
+            else:
+                server_list = {"data": validated_servers}
+        except requests.exceptions.RequestException as e:
+            logger.warning(
+                f"Server list validation warning: {e}. No servers will be processed."
+            )
+            server_list = {"data": []}
+
         server_count = len(server_list.get("data", []))
         logger.info(f"Retrieved {server_count} servers")
 
         summary = backup_servers(server_list)
+        _write_run_summary_json(summary)
         logger.info(
             "Run summary | "
             f"Total: {summary['total_servers']} | "

@@ -5,7 +5,11 @@ from dotenv import load_dotenv
 
 __all__ = [
     "API_KEY",
+    "SEND_NOTIFICATIONS",
     "SEND_EMAILS",
+    "DISCORD_WEBHOOK_URL",
+    "NOTIFY_SUBJECT",
+    "NOTIFY_BODY",
     "GET_URL",
     "SERVERS_URL",
     "MAX_RETRIES",
@@ -15,6 +19,7 @@ __all__ = [
     "POST_BACKUP_SCRIPT",
     "LOCAL_BACKUP_DIR",
     "DOWNLOAD_MAX_MBPS",
+    "RUN_SUMMARY_FILE",
     "LOG_LEVEL",
 ]
 
@@ -24,15 +29,16 @@ load_dotenv()
 
 
 def _resolve_local_backup_dir() -> str:
-    """Resolve local backup directory, with safe Windows default path."""
+    """Resolve local backup directory.
+
+    If LOCAL_BACKUP_DIR is empty, default to $currentPath/Backups
+    where currentPath is the directory where the script is executed.
+    """
     env_path = (os.getenv("LOCAL_BACKUP_DIR") or "").strip()
     if env_path:
         return env_path
 
-    if os.name == "nt":
-        return str(Path.home() / "Documents" / "pterodactyl-backups")
-
-    return ""
+    return str(Path.cwd() / "Backups")
 
 # API key stuff
 API_KEY = os.getenv("API_KEY") or ""
@@ -41,13 +47,26 @@ SERVERS_URL = os.getenv("SERVERS_URL") or ""
 MAX_RETRIES = int(os.getenv("MAX_RETRIES") or "5") or 5
 RETRY_BACKOFF_FACTOR = int(os.getenv("RETRY_BACKOFF_FACTOR") or "0") or 1
 BACKUP_CONCURRENCY = max(1, int(os.getenv("BACKUP_CONCURRENCY") or "3"))
-SEND_EMAILS = (str(os.getenv("SEND_EMAILS") or "").lower() or "true") == "true"
+_send_notifications_env = os.getenv("SEND_NOTIFICATIONS")
+if _send_notifications_env is None:
+    _send_notifications_env = os.getenv("SEND_EMAILS")
+SEND_NOTIFICATIONS = (
+    (str(_send_notifications_env or "").lower() or "false") == "true"
+)
+# Backward compatibility for older code/env naming.
+SEND_EMAILS = SEND_NOTIFICATIONS
+
+DISCORD_WEBHOOK_URL = (os.getenv("DISCORD_WEBHOOK_URL") or "").strip()
+NOTIFY_SUBJECT = os.getenv("NOTIFY_SUBJECT") or os.getenv("EMAIL_SUBJECT") or "Backup Error"
+NOTIFY_BODY = (
+    os.getenv("NOTIFY_BODY")
+    or os.getenv("EMAIL_BODY")
+    or "An error occurred during backup:"
+)
+
 ROTATE = (str(os.getenv("ROTATE") or "").lower() or "false") == "true"
 POST_BACKUP_SCRIPT = os.getenv("POST_BACKUP_SCRIPT")  # Optional
 LOCAL_BACKUP_DIR = _resolve_local_backup_dir()
 DOWNLOAD_MAX_MBPS = max(0.0, float(os.getenv("DOWNLOAD_MAX_MBPS") or "0"))
+RUN_SUMMARY_FILE = os.getenv("RUN_SUMMARY_FILE") or "run_summary.json"
 LOG_LEVEL = os.getenv("LOG_LEVEL") or "ERROR"
-
-EMAIL_SUBJECT = os.getenv("EMAIL_SUBJECT")
-EMAIL_BODY = os.getenv("EMAIL_BODY")
-TO_EMAIL = os.getenv("TO_EMAIL")
