@@ -21,6 +21,7 @@ Pterodactyl Automated Backups is a Python script that automates the process of c
 - **Bounded-parallelism** Processes multiple servers at once with configurable concurrency.
 - **Per-download-throttle** Limits bandwidth per download to reduce load when running backups in parallel.
 - **Run-summary** Prints success/failed/skipped counts, total downloaded size, and total duration to CLI.
+- **Live-progress-bar** Shows one-line progress by default with remaining servers, success/failed counts, and network download/upload traffic.
 - **Run-summary-json** Saves execution summary to `run_summary.json` for auditing/dashboard.
 - **SHA256-integrity-check** Calculates local SHA256 archive checksum and stores checksum comparison metadata.
 - **Lightweight-api-validation** Validates key API payloads (server list, backup detail, download link).
@@ -61,6 +62,8 @@ To install Automated Backups, follow these steps:
    - Optional: tune `BACKUP_CONCURRENCY` (recommended 3-5).
    - Optional: set `DOWNLOAD_MAX_MBPS` (per download, `0` means unlimited).
    - Optional: set `RUN_SUMMARY_FILE` (default `run_summary.json`).
+   - Optional: set `LOG_LEVEL` and `LOG_INCLUDE` to control console verbosity and show only specific logs.
+   - Optional: set `SHOW_PROGRESS` (`True` by default) to enable/disable live progress bar.
 7. Test the script using following command: `python3 backup.py`
 
 ## Local Backup Folder Structure

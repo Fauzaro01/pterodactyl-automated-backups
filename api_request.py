@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Dict, Any, Optional
 import time
+from threading import Lock
 
 from logprise import logger
 import requests
@@ -10,7 +11,47 @@ from urllib3 import Retry
 from config import API_KEY, MAX_RETRIES, RETRY_BACKOFF_FACTOR
 
 
-__all__ = ["request"]
+__all__ = ["request", "get_traffic_stats", "reset_traffic_stats"]
+
+
+_TRAFFIC_LOCK = Lock()
+_TRAFFIC_STATS = {
+    "uploaded_bytes": 0,
+    "downloaded_bytes": 0,
+}
+
+
+def _len_bytes(value: Any) -> int:
+    """Best-effort byte size for request payload/body."""
+    if value is None:
+        return 0
+    if isinstance(value, bytes):
+        return len(value)
+    if isinstance(value, str):
+        return len(value.encode("utf-8"))
+    return len(str(value).encode("utf-8"))
+
+
+def _add_traffic(uploaded: int = 0, downloaded: int = 0) -> None:
+    with _TRAFFIC_LOCK:
+        _TRAFFIC_STATS["uploaded_bytes"] += max(0, int(uploaded))
+        _TRAFFIC_STATS["downloaded_bytes"] += max(0, int(downloaded))
+
+
+def get_traffic_stats() -> Dict[str, int]:
+    """Get cumulative API traffic stats since last reset."""
+    with _TRAFFIC_LOCK:
+        return {
+            "uploaded_bytes": int(_TRAFFIC_STATS["uploaded_bytes"]),
+            "downloaded_bytes": int(_TRAFFIC_STATS["downloaded_bytes"]),
+        }
+
+
+def reset_traffic_stats() -> None:
+    """Reset cumulative API traffic stats."""
+    with _TRAFFIC_LOCK:
+        _TRAFFIC_STATS["uploaded_bytes"] = 0
+        _TRAFFIC_STATS["downloaded_bytes"] = 0
 
 
 @lru_cache(1)
@@ -53,6 +94,10 @@ def _make_single_request(
 
             response = _get_session().request(method=method, url=url, json=data)
             elapsed = time.time() - start_time
+
+            req_body_size = _len_bytes(getattr(response.request, "body", None))
+            resp_body_size = len(response.content or b"")
+            _add_traffic(uploaded=req_body_size, downloaded=resp_body_size)
 
             if response.status_code >= 400:
                 error_info = response.json().get(

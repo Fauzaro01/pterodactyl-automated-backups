@@ -21,6 +21,8 @@ __all__ = [
     "DOWNLOAD_MAX_MBPS",
     "RUN_SUMMARY_FILE",
     "LOG_LEVEL",
+    "LOG_INCLUDE",
+    "SHOW_PROGRESS",
 ]
 
 
@@ -70,3 +72,5 @@ LOCAL_BACKUP_DIR = _resolve_local_backup_dir()
 DOWNLOAD_MAX_MBPS = max(0.0, float(os.getenv("DOWNLOAD_MAX_MBPS") or "0"))
 RUN_SUMMARY_FILE = os.getenv("RUN_SUMMARY_FILE") or "run_summary.json"
 LOG_LEVEL = os.getenv("LOG_LEVEL") or "ERROR"
+LOG_INCLUDE = os.getenv("LOG_INCLUDE") or ""
+SHOW_PROGRESS = (str(os.getenv("SHOW_PROGRESS") or "").lower() or "true") == "true"

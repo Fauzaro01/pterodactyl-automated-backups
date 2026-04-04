@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import json
 import re
@@ -6,13 +7,14 @@ import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from urllib.parse import unquote, urlparse
 from typing import Callable, Dict, List, Any, Optional
 
 from logprise import logger
 import requests
 
-from api_request import request
+from api_request import get_traffic_stats, request, reset_traffic_stats
 from config import (
     BACKUP_CONCURRENCY,
     DOWNLOAD_MAX_MBPS,
@@ -23,7 +25,29 @@ from config import (
     ROTATE,
     RUN_SUMMARY_FILE,
     SERVERS_URL,
+    SHOW_PROGRESS,
 )
+
+
+_DIRECT_DOWNLOAD_LOCK = Lock()
+_DIRECT_DOWNLOAD_BYTES = 0
+
+
+def _add_direct_download_traffic(downloaded: int) -> None:
+    global _DIRECT_DOWNLOAD_BYTES
+    with _DIRECT_DOWNLOAD_LOCK:
+        _DIRECT_DOWNLOAD_BYTES += max(0, int(downloaded))
+
+
+def _get_direct_download_traffic() -> int:
+    with _DIRECT_DOWNLOAD_LOCK:
+        return int(_DIRECT_DOWNLOAD_BYTES)
+
+
+def _reset_direct_download_traffic() -> None:
+    global _DIRECT_DOWNLOAD_BYTES
+    with _DIRECT_DOWNLOAD_LOCK:
+        _DIRECT_DOWNLOAD_BYTES = 0
 
 
 def _sanitize_path_part(value: str) -> str:
@@ -78,6 +102,45 @@ def _format_size(size_bytes: int) -> str:
         size /= 1024
 
     return f"{size_bytes} B"
+
+
+def _render_progress_bar(
+    completed: int,
+    total: int,
+    success: int,
+    failed: int,
+    skipped: int,
+    run_started_at: float,
+) -> None:
+    """Render one-line progress status to stdout."""
+    if total <= 0:
+        return
+
+    bar_width = 28
+    ratio = min(1.0, max(0.0, completed / total))
+    filled = int(bar_width * ratio)
+    bar = "#" * filled + "-" * (bar_width - filled)
+    remaining = max(0, total - completed)
+    elapsed = time.time() - run_started_at
+
+    api_traffic = get_traffic_stats()
+    upload_bytes = int(api_traffic.get("uploaded_bytes") or 0)
+    download_bytes = int(api_traffic.get("downloaded_bytes") or 0) + _get_direct_download_traffic()
+
+    line = (
+        f"\r[{bar}] {completed}/{total} "
+        f"S:{success} F:{failed} Sk:{skipped} "
+        f"Remaining:{remaining} "
+        f"DL:{_format_size(download_bytes)} UL:{_format_size(upload_bytes)} "
+        f"Elapsed:{elapsed:.1f}s"
+    )
+
+    sys.stdout.write(line)
+    sys.stdout.flush()
+
+    if completed >= total:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
 
 
 def _mb_to_human(value_mb: Any) -> str:
@@ -322,6 +385,7 @@ def _download_archive_with_resume(
                     for chunk in response.iter_content(chunk_size=1024 * 1024):
                         if chunk:
                             file_handler.write(chunk)
+                            _add_direct_download_traffic(len(chunk))
                             if max_bytes_per_sec > 0:
                                 attempt_downloaded += len(chunk)
                                 elapsed = time.monotonic() - attempt_start
@@ -632,6 +696,9 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
     server_count = len(servers)
     started_at = time.time()
 
+    reset_traffic_stats()
+    _reset_direct_download_traffic()
+
     if server_count == 0:
         return {
             "total_servers": 0,
@@ -642,6 +709,8 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
             "errors": [],
             "server_results": [],
             "total_download_bytes": 0,
+            "network_download_bytes": 0,
+            "network_upload_bytes": 0,
             "duration_seconds": 0.0,
         }
 
@@ -651,6 +720,13 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     results: List[Dict[str, Any]] = []
+    completed = 0
+    success = 0
+    failed = 0
+    skipped = 0
+
+    if SHOW_PROGRESS:
+        _render_progress_bar(0, server_count, 0, 0, 0, started_at)
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
@@ -661,10 +737,18 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
         for future in as_completed(futures):
             result = future.result()
             results.append(result)
+            completed += 1
 
             server_id = result["server_id"]
             status = result["status"]
             duration = result["duration_seconds"]
+
+            if status == "success":
+                success += 1
+            elif status == "skipped":
+                skipped += 1
+            else:
+                failed += 1
 
             if status == "success":
                 logger.success(
@@ -677,6 +761,16 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
                     f"[{server_id}] FAILED in {duration:.2f}s | {result.get('error', 'Unknown error')}"
                 )
 
+            if SHOW_PROGRESS:
+                _render_progress_bar(
+                    completed,
+                    server_count,
+                    success,
+                    failed,
+                    skipped,
+                    started_at,
+                )
+
     failed_servers = [r["server_id"] for r in results if r["status"] == "failed"]
     success_count = sum(1 for r in results if r["status"] == "success")
     skipped_count = sum(1 for r in results if r["status"] == "skipped")
@@ -687,6 +781,9 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
         if r["status"] == "failed" and r.get("error")
     ]
     total_download_bytes = sum(int(r.get("download_size") or 0) for r in results)
+    api_traffic = get_traffic_stats()
+    network_download_bytes = int(api_traffic.get("downloaded_bytes") or 0) + _get_direct_download_traffic()
+    network_upload_bytes = int(api_traffic.get("uploaded_bytes") or 0)
     duration_seconds = round(time.time() - started_at, 2)
 
     return {
@@ -698,6 +795,8 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
         "errors": errors,
         "server_results": results,
         "total_download_bytes": total_download_bytes,
+        "network_download_bytes": network_download_bytes,
+        "network_upload_bytes": network_upload_bytes,
         "duration_seconds": duration_seconds,
     }
 
@@ -714,6 +813,10 @@ def _write_run_summary_json(summary: Dict[str, Any]) -> None:
             "skipped_count": summary.get("skipped_count", 0),
             "total_download_bytes": summary.get("total_download_bytes", 0),
             "total_download_human": _format_size(int(summary.get("total_download_bytes", 0))),
+            "network_download_bytes": summary.get("network_download_bytes", 0),
+            "network_download_human": _format_size(int(summary.get("network_download_bytes", 0))),
+            "network_upload_bytes": summary.get("network_upload_bytes", 0),
+            "network_upload_human": _format_size(int(summary.get("network_upload_bytes", 0))),
             "duration_seconds": summary.get("duration_seconds", 0),
         },
         "failed_servers": summary.get("failed_servers", []),
@@ -753,7 +856,8 @@ if __name__ == "__main__":
         f"LOCAL_BACKUP_DIR={LOCAL_BACKUP_DIR}, "
         f"BACKUP_CONCURRENCY={BACKUP_CONCURRENCY}, "
         f"DOWNLOAD_MAX_MBPS={DOWNLOAD_MAX_MBPS}, "
-        f"RUN_SUMMARY_FILE={RUN_SUMMARY_FILE}"
+        f"RUN_SUMMARY_FILE={RUN_SUMMARY_FILE}, "
+        f"SHOW_PROGRESS={SHOW_PROGRESS}"
     )
     try:
         server_list = request(GET_URL, data={"per_page": 100, "type": "admin"})
@@ -781,6 +885,8 @@ if __name__ == "__main__":
             f"Failed: {summary['failed_count']} | "
             f"Skipped: {summary['skipped_count']} | "
             f"Downloaded: {_format_size(summary['total_download_bytes'])} | "
+            f"Network DL: {_format_size(summary['network_download_bytes'])} | "
+            f"Network UL: {_format_size(summary['network_upload_bytes'])} | "
             f"Duration: {summary['duration_seconds']:.2f}s"
         )
 

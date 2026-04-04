@@ -1,15 +1,60 @@
 import importlib
 import time
+import sys
+from typing import List
 
 from logprise import logger
 import requests
 
-from config import DISCORD_WEBHOOK_URL, LOG_LEVEL, NOTIFY_BODY, NOTIFY_SUBJECT, SEND_NOTIFICATIONS
+from config import (
+    DISCORD_WEBHOOK_URL,
+    LOG_INCLUDE,
+    LOG_LEVEL,
+    NOTIFY_BODY,
+    NOTIFY_SUBJECT,
+    SEND_NOTIFICATIONS,
+)
 
 
 __all__ = ["notify_error"]
 
-# Add file handler for all logs
+
+def _parse_log_include(include_value: str) -> List[str]:
+    """Parse comma-separated include tokens for log filtering."""
+    return [x.strip().lower() for x in include_value.split(",") if x.strip()]
+
+
+LOG_INCLUDE_TOKENS = _parse_log_include(LOG_INCLUDE)
+
+
+def _console_filter(record: dict) -> bool:
+    """Filter console logs by LOG_INCLUDE tokens when provided."""
+    if not LOG_INCLUDE_TOKENS:
+        return True
+
+    haystack = " ".join(
+        [
+            str(record.get("name", "")),
+            str(record.get("function", "")),
+            str(record.get("message", "")),
+            str(record.get("level", {}).name if record.get("level") else ""),
+        ]
+    ).lower()
+
+    return any(token in haystack for token in LOG_INCLUDE_TOKENS)
+
+# Remove default sink so we can control verbosity consistently
+logger.remove()
+
+# Console handler (respects LOG_LEVEL and optional LOG_INCLUDE filter)
+logger.add(
+    sys.stderr,
+    level=LOG_LEVEL,
+    filter=_console_filter,
+    format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} - {message}",
+)
+
+# Add file handler for all logs (kept unfiltered for full history)
 logger.add(
     "backup.log",
     rotation="500 KB",
@@ -89,6 +134,10 @@ def _check_required(name: str) -> None:
 
 # Initialize and validate configuration
 logger.info(f"Initializing with log level: {LOG_LEVEL}")
+if LOG_INCLUDE_TOKENS:
+    logger.info(
+        f"Console log include filter active: {', '.join(LOG_INCLUDE_TOKENS)}"
+    )
 start_time = time.time()
 
 _check_required("API_KEY")
