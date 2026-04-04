@@ -26,6 +26,8 @@ Pterodactyl Automated Backups is a Python script that automates the process of c
 - **SHA256-integrity-check** Calculates local SHA256 archive checksum and stores checksum comparison metadata.
 - **Lightweight-api-validation** Validates key API payloads (server list, backup detail, download link).
 - **Detailed-server-metadata** Stores richer per-server metadata for easier auditing and troubleshooting.
+- **Dry-run-mode** Simulates the backup process using `--dry-run` without creating/deleting/downloading backups.
+- **Retention-policy** Supports automatic cleanup of old local and remote backups by age (`RETENTION_DAYS_LOCAL`, `RETENTION_DAYS_REMOTE`).
 
 ## Prerequisites
 
@@ -61,10 +63,12 @@ To install Automated Backups, follow these steps:
      - If not set (Windows/Linux), default path is `$currentPath/Backups`.
    - Optional: tune `BACKUP_CONCURRENCY` (recommended 3-5).
    - Optional: set `DOWNLOAD_MAX_MBPS` (per download, `0` means unlimited).
+   - Optional: set `RETENTION_DAYS_LOCAL` and `RETENTION_DAYS_REMOTE` (days, `0` disables retention).
    - Optional: set `RUN_SUMMARY_FILE` (default `run_summary.json`).
    - Optional: set `LOG_LEVEL` and `LOG_INCLUDE` to control console verbosity and show only specific logs.
    - Optional: set `SHOW_PROGRESS` (`True` by default) to enable/disable live progress bar.
 7. Test the script using following command: `python3 backup.py`
+   - Dry-run simulation: `python3 backup.py --dry-run`
 
 ## Local Backup Folder Structure
 
@@ -77,6 +81,12 @@ When `LOCAL_BACKUP_DIR` is set (or defaulted to `$currentPath/Backups`), the scr
 `server_info.json` now contains richer details (server status, limits, container/startup info, latest backup summary, local file info, and API context), including explicit `spec` fields for database/allocation/backup limits and CPU/memory/disk resources. `backup_<backup_uuid>.json` contains metadata about the downloaded backup file, including local `archive_sha256` and checksum comparison status.
 
 If a download is interrupted, the script retries and resumes from the partial `.part` file when the remote endpoint supports `Range` requests.
+
+Retention behavior:
+
+- `RETENTION_DAYS_LOCAL`: removes local files matching `backup_*` older than N days.
+- `RETENTION_DAYS_REMOTE`: removes remote (panel) backups older than N days, skipping locked backups.
+- Set either value to `0` to disable that retention path.
 
 `*** Please note: Ensure the account you used to generate the panel api key does not own any of the servers you wish to be backed up. ***`
 

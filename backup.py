@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import time
@@ -5,7 +6,7 @@ import json
 import re
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from urllib.parse import unquote, urlparse
@@ -22,6 +23,8 @@ from config import (
     LOCAL_BACKUP_DIR,
     MAX_RETRIES,
     POST_BACKUP_SCRIPT,
+    RETENTION_DAYS_LOCAL,
+    RETENTION_DAYS_REMOTE,
     ROTATE,
     RUN_SUMMARY_FILE,
     SERVERS_URL,
@@ -155,6 +158,21 @@ def _mb_to_human(value_mb: Any) -> str:
 def _iso_now() -> str:
     """Current UTC timestamp in ISO8601 format."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso_datetime(value: Any) -> Optional[datetime]:
+    """Parse ISO8601 timestamps from API safely."""
+    if not value:
+        return None
+
+    try:
+        normalized = str(value).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (TypeError, ValueError):
+        return None
 
 
 def _validate_server_list_payload(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -541,7 +559,121 @@ def _wait_backup_completion(
         time.sleep(10)
 
 
-def remove_old_backup(server: Dict[str, Any]) -> None:
+def _cleanup_local_retention(retention_days: int, dry_run: bool = False) -> Dict[str, int]:
+    """Delete local backup files older than retention window."""
+    removed_files = 0
+    reclaimed_bytes = 0
+
+    if retention_days <= 0 or not LOCAL_BACKUP_DIR:
+        return {"removed_files": 0, "reclaimed_bytes": 0}
+
+    base_dir = Path(LOCAL_BACKUP_DIR).expanduser()
+    if not base_dir.exists():
+        logger.info(
+            f"Local retention skipped, directory not found: {base_dir}"
+        )
+        return {"removed_files": 0, "reclaimed_bytes": 0}
+
+    cutoff_ts = time.time() - (retention_days * 86400)
+
+    for file_path in base_dir.rglob("backup_*"):
+        if not file_path.is_file():
+            continue
+
+        try:
+            stat = file_path.stat()
+        except OSError:
+            continue
+
+        if stat.st_mtime >= cutoff_ts:
+            continue
+
+        if dry_run:
+            logger.info(
+                f"[DRY-RUN] Local retention would remove: {file_path} ({_format_size(stat.st_size)})"
+            )
+        else:
+            try:
+                file_path.unlink()
+                logger.info(
+                    f"Local retention removed: {file_path} ({_format_size(stat.st_size)})"
+                )
+            except OSError as e:
+                logger.warning(f"Failed to remove retained file {file_path}: {e}")
+                continue
+
+        removed_files += 1
+        reclaimed_bytes += int(stat.st_size)
+
+    mode = "DRY-RUN" if dry_run else "ACTIVE"
+    logger.info(
+        f"Local retention ({mode}) complete | days={retention_days} | files={removed_files} | reclaimed={_format_size(reclaimed_bytes)}"
+    )
+    return {"removed_files": removed_files, "reclaimed_bytes": reclaimed_bytes}
+
+
+def _cleanup_remote_retention(
+    server: Dict[str, Any],
+    retention_days: int,
+    dry_run: bool = False,
+) -> int:
+    """Delete remote backups older than retention window for a single server."""
+    if retention_days <= 0:
+        return 0
+
+    server_attr = server["attributes"]
+    server_id = server_attr["identifier"]
+    server_name = server_attr["name"]
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=retention_days)
+
+    logger.info(
+        f"[{server_id}] Checking remote retention for '{server_name}' ({retention_days} days)"
+    )
+
+    url = f"{SERVERS_URL}{server_id}/backups"
+    response = request(url)
+    backups = response.get("data") or []
+
+    deleted = 0
+    for backup in backups:
+        attributes = (backup or {}).get("attributes") or {}
+        backup_uuid = attributes.get("uuid")
+        backup_name = attributes.get("name") or f"backup_{backup_uuid}"
+
+        created_at = _parse_iso_datetime(attributes.get("created_at"))
+        if not created_at or created_at >= cutoff_dt:
+            continue
+
+        if attributes.get("is_locked"):
+            logger.info(
+                f"[{server_id}] Retention skip locked backup '{backup_name}'"
+            )
+            continue
+
+        delete_url = f"{SERVERS_URL}{server_id}/backups/{backup_uuid}"
+        if dry_run:
+            logger.info(
+                f"[{server_id}] [DRY-RUN] Remote retention would delete '{backup_name}' ({backup_uuid})"
+            )
+        else:
+            logger.info(
+                f"[{server_id}] Remote retention deleting '{backup_name}' ({backup_uuid})"
+            )
+            request(delete_url, method="DELETE")
+            time.sleep(1)
+
+        deleted += 1
+
+    if deleted > 0:
+        mode = "would delete" if dry_run else "deleted"
+        logger.info(
+            f"[{server_id}] Remote retention {mode} {deleted} old backup(s)"
+        )
+
+    return deleted
+
+
+def remove_old_backup(server: Dict[str, Any], dry_run: bool = False) -> int:
     """Remove older backups when limit is reached."""
     server_id = server["attributes"]["identifier"]
     backup_limit = server["attributes"]["feature_limits"]["backups"]
@@ -554,7 +686,7 @@ def remove_old_backup(server: Dict[str, Any]) -> None:
         logger.info(
             f"[{server_id}] ==> No backups needed for this server"
         )
-        return
+        return 0
 
     try:
         url = f"{SERVERS_URL}{server_id}/backups"
@@ -585,14 +717,19 @@ def remove_old_backup(server: Dict[str, Any]) -> None:
                     continue
 
                 url = f"{SERVERS_URL}{server_id}/backups/{backup_uuid}"
-                logger.info(
-                    f"[{server_id}] Removing backup: '{backup_name}' (UUID: {backup_uuid})"
-                )
-
-                request(url, method="DELETE")
+                if dry_run:
+                    logger.info(
+                        f"[{server_id}] [DRY-RUN] Would remove backup: '{backup_name}' (UUID: {backup_uuid})"
+                    )
+                else:
+                    logger.info(
+                        f"[{server_id}] Removing backup: '{backup_name}' (UUID: {backup_uuid})"
+                    )
+                    request(url, method="DELETE")
                 deleted += 1
                 to_delete -= 1
-                time.sleep(2)
+                if not dry_run:
+                    time.sleep(2)
 
             if to_delete > 0:
                 logger.error(
@@ -604,11 +741,20 @@ def remove_old_backup(server: Dict[str, Any]) -> None:
                 f"[{server_id}] No backups need removal ({backup_count}/{backup_limit})"
             )
 
+        return deleted
+
     except requests.exceptions.RequestException as e:
         logger.error(f"[{server_id}] Error deleting backups: {e}")
+        return 0
 
 
-def _process_single_server(server: Dict[str, Any], index: int, total: int) -> Dict[str, Any]:
+def _process_single_server(
+    server: Dict[str, Any],
+    index: int,
+    total: int,
+    dry_run: bool = False,
+    retention_days_remote: int = 0,
+) -> Dict[str, Any]:
     """Process a single server backup and return server result summary."""
     server_attr = server["attributes"]
     server_id = server_attr["identifier"]
@@ -625,17 +771,42 @@ def _process_single_server(server: Dict[str, Any], index: int, total: int) -> Di
         "checksum_match": None,
         "error": "",
         "duration_seconds": 0.0,
+        "simulated": False,
+        "remote_retention_deleted": 0,
     }
 
     logger.info(f"[{server_id}] ({index}/{total}) Processing '{server_name}'")
 
     try:
+        if retention_days_remote > 0:
+            result["remote_retention_deleted"] = _cleanup_remote_retention(
+                server,
+                retention_days=retention_days_remote,
+                dry_run=dry_run,
+            )
+
         if ROTATE:
-            remove_old_backup(server)
+            remove_old_backup(server, dry_run=dry_run)
 
         if backup_limit == 0:
             logger.info(f"[{server_id}] Backup limit is 0, skipping backup")
             result["status"] = "skipped"
+            return result
+
+        if dry_run:
+            result["simulated"] = True
+            logger.info(
+                f"[{server_id}] [DRY-RUN] Would create backup for '{server_name}'"
+            )
+            if LOCAL_BACKUP_DIR:
+                logger.info(
+                    f"[{server_id}] [DRY-RUN] Would wait backup completion and download archive to local storage"
+                )
+            if POST_BACKUP_SCRIPT:
+                logger.info(
+                    f"[{server_id}] [DRY-RUN] Would run post-backup script"
+                )
+            result["status"] = "success"
             return result
 
         url = f"{SERVERS_URL}{server_id}/backups"
@@ -678,7 +849,12 @@ def _process_single_server(server: Dict[str, Any], index: int, total: int) -> Di
         result["duration_seconds"] = round(time.time() - started_at, 2)
 
 
-def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
+def backup_servers(
+    all_servers: Dict[str, Any],
+    dry_run: bool = False,
+    retention_days_local: int = 0,
+    retention_days_remote: int = 0,
+) -> Dict[str, Any]:
     """Backup all servers with bounded parallelism and return run summary."""
     if not isinstance(all_servers, dict):
         logger.warning(
@@ -698,6 +874,7 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
 
     reset_traffic_stats()
     _reset_direct_download_traffic()
+    local_retention = _cleanup_local_retention(retention_days_local, dry_run=dry_run)
 
     if server_count == 0:
         return {
@@ -711,6 +888,10 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
             "total_download_bytes": 0,
             "network_download_bytes": 0,
             "network_upload_bytes": 0,
+            "dry_run": dry_run,
+            "local_retention_removed_files": local_retention.get("removed_files", 0),
+            "local_retention_reclaimed_bytes": local_retention.get("reclaimed_bytes", 0),
+            "remote_retention_deleted": 0,
             "duration_seconds": 0.0,
         }
 
@@ -730,7 +911,14 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(_process_single_server, server, i, server_count)
+            executor.submit(
+                _process_single_server,
+                server,
+                i,
+                server_count,
+                dry_run,
+                retention_days_remote,
+            )
             for i, server in enumerate(servers, 1)
         ]
 
@@ -784,6 +972,7 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
     api_traffic = get_traffic_stats()
     network_download_bytes = int(api_traffic.get("downloaded_bytes") or 0) + _get_direct_download_traffic()
     network_upload_bytes = int(api_traffic.get("uploaded_bytes") or 0)
+    remote_retention_deleted = sum(int(r.get("remote_retention_deleted") or 0) for r in results)
     duration_seconds = round(time.time() - started_at, 2)
 
     return {
@@ -797,6 +986,10 @@ def backup_servers(all_servers: Dict[str, Any]) -> Dict[str, Any]:
         "total_download_bytes": total_download_bytes,
         "network_download_bytes": network_download_bytes,
         "network_upload_bytes": network_upload_bytes,
+        "dry_run": dry_run,
+        "local_retention_removed_files": local_retention.get("removed_files", 0),
+        "local_retention_reclaimed_bytes": local_retention.get("reclaimed_bytes", 0),
+        "remote_retention_deleted": remote_retention_deleted,
         "duration_seconds": duration_seconds,
     }
 
@@ -811,12 +1004,19 @@ def _write_run_summary_json(summary: Dict[str, Any]) -> None:
             "success_count": summary.get("success_count", 0),
             "failed_count": summary.get("failed_count", 0),
             "skipped_count": summary.get("skipped_count", 0),
+            "dry_run": bool(summary.get("dry_run", False)),
             "total_download_bytes": summary.get("total_download_bytes", 0),
             "total_download_human": _format_size(int(summary.get("total_download_bytes", 0))),
             "network_download_bytes": summary.get("network_download_bytes", 0),
             "network_download_human": _format_size(int(summary.get("network_download_bytes", 0))),
             "network_upload_bytes": summary.get("network_upload_bytes", 0),
             "network_upload_human": _format_size(int(summary.get("network_upload_bytes", 0))),
+            "local_retention_removed_files": summary.get("local_retention_removed_files", 0),
+            "local_retention_reclaimed_bytes": summary.get("local_retention_reclaimed_bytes", 0),
+            "local_retention_reclaimed_human": _format_size(
+                int(summary.get("local_retention_reclaimed_bytes", 0))
+            ),
+            "remote_retention_deleted": summary.get("remote_retention_deleted", 0),
             "duration_seconds": summary.get("duration_seconds", 0),
         },
         "failed_servers": summary.get("failed_servers", []),
@@ -848,12 +1048,30 @@ def run_script(server_id: str, backup_uuid: str) -> None:
         logger.success(f"[{server_id}] Post-backup script completed successfully")
 
 
+def _parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for runtime behavior."""
+    parser = argparse.ArgumentParser(
+        description="Pterodactyl automated backups"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Simulate backup flow without creating/deleting/downloading backups",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
+    cli_args = _parse_args()
+
     logger.info(
         "Backup script started, "
+        f"DRY_RUN={cli_args.dry_run}, "
         f"ROTATE={ROTATE}, "
         f"POST_BACKUP_SCRIPT={POST_BACKUP_SCRIPT}, "
         f"LOCAL_BACKUP_DIR={LOCAL_BACKUP_DIR}, "
+        f"RETENTION_DAYS_LOCAL={RETENTION_DAYS_LOCAL}, "
+        f"RETENTION_DAYS_REMOTE={RETENTION_DAYS_REMOTE}, "
         f"BACKUP_CONCURRENCY={BACKUP_CONCURRENCY}, "
         f"DOWNLOAD_MAX_MBPS={DOWNLOAD_MAX_MBPS}, "
         f"RUN_SUMMARY_FILE={RUN_SUMMARY_FILE}, "
@@ -876,7 +1094,12 @@ if __name__ == "__main__":
         server_count = len(server_list.get("data", []))
         logger.info(f"Retrieved {server_count} servers")
 
-        summary = backup_servers(server_list)
+        summary = backup_servers(
+            server_list,
+            dry_run=cli_args.dry_run,
+            retention_days_local=RETENTION_DAYS_LOCAL,
+            retention_days_remote=RETENTION_DAYS_REMOTE,
+        )
         _write_run_summary_json(summary)
         logger.info(
             "Run summary | "
@@ -884,9 +1107,12 @@ if __name__ == "__main__":
             f"Success: {summary['success_count']} | "
             f"Failed: {summary['failed_count']} | "
             f"Skipped: {summary['skipped_count']} | "
+            f"DryRun: {summary.get('dry_run')} | "
             f"Downloaded: {_format_size(summary['total_download_bytes'])} | "
             f"Network DL: {_format_size(summary['network_download_bytes'])} | "
             f"Network UL: {_format_size(summary['network_upload_bytes'])} | "
+            f"Local Retention Removed: {summary.get('local_retention_removed_files', 0)} file(s) | "
+            f"Remote Retention Deleted: {summary.get('remote_retention_deleted', 0)} backup(s) | "
             f"Duration: {summary['duration_seconds']:.2f}s"
         )
 
