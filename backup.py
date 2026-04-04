@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
-from typing import Dict, List, Any, Optional
+from typing import Callable, Dict, List, Any, Optional
 
 from logprise import logger
 import requests
@@ -259,7 +259,7 @@ def _build_server_info_payload(
 
 
 def _download_archive_with_resume(
-    download_url: str,
+    download_url_getter: Callable[[], str],
     archive_path: Path,
     server_id: str,
 ) -> int:
@@ -281,6 +281,7 @@ def _download_archive_with_resume(
     expected_total_size: Optional[int] = None
 
     for attempt in range(1, MAX_RETRIES + 1):
+        download_url = download_url_getter()
         existing_size = partial_path.stat().st_size if partial_path.exists() else 0
         headers = {}
         write_mode = "wb"
@@ -370,25 +371,18 @@ def _save_backup_locally(
     server_dir = Path(LOCAL_BACKUP_DIR).expanduser() / f"{safe_server_name}_{server_id}"
     server_dir.mkdir(parents=True, exist_ok=True)
 
-    download_payload = request(
-        f"{server_backup_url}/{backup_uuid}/download",
-        fetch_all_pages=False,
-    )
-    _validate_download_payload(download_payload, server_id)
-    download_url = _extract_download_url(download_payload)
-
-    with requests.get(
-        download_url,
-        stream=True,
-        timeout=120,
-        headers={"Range": "bytes=0-0"},
-    ) as response:
-        response.raise_for_status()
-        filename = _resolve_filename(response, backup_uuid)
-
-    archive_path = server_dir / filename
+    archive_path = server_dir / f"backup_{backup_uuid}.zip"
     logger.info(f"[{server_id}] Downloading backup archive to {server_dir}")
-    archive_size = _download_archive_with_resume(download_url, archive_path, server_id)
+
+    def _get_download_url() -> str:
+        payload = request(
+            f"{server_backup_url}/{backup_uuid}/download",
+            fetch_all_pages=False,
+        )
+        _validate_download_payload(payload, server_id)
+        return _extract_download_url(payload)
+
+    archive_size = _download_archive_with_resume(_get_download_url, archive_path, server_id)
     archive_sha256 = _calculate_sha256(archive_path)
 
     backup_attributes = backup_details.get("attributes", {})
